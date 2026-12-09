@@ -271,12 +271,29 @@ export const D3DFMT_X8R8G8B8 = 0x16;   // 22 — the opaque render targets
 export const D3DFMT_A4R4G4B4 = 0x1a;   // 26 — the dead 4444 path
 export const D3DFMT_D24S8 = 0x4b;      // 75 — the shared depth-stencil
 
-/** Stride of a supported FVF. Sonnet has exactly one. */
-export function fvfStride(fvf) {
-  if (fvf === FVF_XYZ_NORMAL_DIFFUSE_TEX2) return FVF_SONNET_STRIDE;
-  throw new Error('minid3d8: unsupported FVF 0x' + (fvf >>> 0).toString(16) +
-    ' (Sonnet uses only 0x252 = XYZ|NORMAL|DIFFUSE|TEX2, stride 44)');
+export const D3DFVF_XYZRHW = 0x004;
+/**
+ * The FVFs a consumer has recorded, and nothing else (a new one throws, loudly):
+ *   0x252 XYZ|NORMAL|DIFFUSE|TEX2   Sonnet, every vertex
+ *   0x112 XYZ|NORMAL|TEX1           synergy remix's meshes (no vertex colour)
+ *   0x142 XYZ|DIFFUSE|TEX1          synergy remix's billboards
+ *   0x144 XYZRHW|DIFFUSE|TEX1       synergy remix's sprites (pre-transformed)
+ * Offsets in D3D's FVF order: position, normal, diffuse, then the texcoord sets.
+ */
+const FVF_LAYOUTS = new Map([
+  [0x252, { stride: 44, pos: 0, posSize: 3, normal: 12, diffuse: 24, uv0: 28, uv1: 36 }],
+  [0x112, { stride: 32, pos: 0, posSize: 3, normal: 12, diffuse: -1, uv0: 24, uv1: -1 }],
+  [0x142, { stride: 24, pos: 0, posSize: 3, normal: -1, diffuse: 12, uv0: 16, uv1: -1 }],
+  [0x144, { stride: 28, pos: 0, posSize: 4, normal: -1, diffuse: 16, uv0: 20, uv1: -1 }],
+]);
+export function fvfLayout(fvf) {
+  const l = FVF_LAYOUTS.get(fvf >>> 0);
+  if (!l) throw new Error('minid3d8: unsupported FVF 0x' + (fvf >>> 0).toString(16) +
+    ' (implemented: 0x252, 0x112, 0x142, 0x144 — the ones recorded)');
+  return l;
 }
+/** Stride of a supported FVF. */
+export function fvfStride(fvf) { return fvfLayout(fvf).stride; }
 
 /** Pack a D3DCOLOR (0xAARRGGBB) from 0..255 components. */
 export function D3DCOLOR_ARGB(a, r, g, b) {
@@ -622,7 +639,7 @@ precision highp float;
 #define MAX_LIGHTS ${MAX_LIGHTS}
 
 // FVF 0x252, stride 44. Offsets 0 / 12 / 24 / 28 / 36.
-layout(location = 0) in vec3 aPos;
+layout(location = 0) in vec4 aPos;          // w = 1 unless XYZRHW (then rhw)
 layout(location = 1) in vec3 aNormal;
 // D3DCOLOR bytes as they sit in memory: B,G,R,A (impedance note 4).
 layout(location = 2) in vec4 aDiffuseBGRA;
@@ -639,6 +656,18 @@ uniform mat3 uCamNormalMat; // inverse transpose of WORLD*VIEW's 3x3 — the cam
 uniform bool  uLighting;
 uniform vec3  uAmbient;                    // D3DRS_AMBIENT, unpacked
 uniform vec3  uMatAmbient;                 // D3DMATERIAL8.Ambient.rgb
+uniform vec4  uMatDiffuse;                 // D3DMATERIAL8.Diffuse: the diffuse source when the FVF has no colour
+uniform vec3  uMatSpecular;                // D3DMATERIAL8.Specular.rgb
+uniform float uMatPower;                   // D3DMATERIAL8.Power
+uniform bool  uSpecular;                   // D3DRS_SPECULARENABLE
+uniform bool  uHasDiffuse;                 // the FVF carries D3DFVF_DIFFUSE
+uniform bool  uRHW;                        // the FVF is D3DFVF_XYZRHW: screen space, unlit, unfogged
+uniform vec4  uViewportPx;                 // the D3D viewport (x, y, w, h), logical pixels
+uniform float uPixelBias;                  // one GL subpixel step, in logical pixels (see the XYZRHW path)
+uniform vec3  uEye;                        // the camera in WORLD space (D3DRS_LOCALVIEWER's default TRUE)
+uniform int   uLightType[MAX_LIGHTS];      // D3DLIGHT_POINT 1, D3DLIGHT_DIRECTIONAL 3
+uniform vec3  uLightDir[MAX_LIGHTS];       // WORLD space, normalised (directional)
+uniform vec3  uLightSpecular[MAX_LIGHTS];
 uniform int   uNumLights;                  // compacted: only enabled lights
 uniform vec3  uLightPos[MAX_LIGHTS];       // WORLD space
 uniform vec3  uLightDiffuse[MAX_LIGHTS];
@@ -667,6 +696,7 @@ uniform bool uClipEnable;
 uniform vec4 uClipPlane;     // WORLD space; visible half-space is dot >= 0
 
 out vec4 vDiffuse;
+out vec3 vSpecular;
 flat out vec4 vDiffuseFlat;
 out vec2 vUV0;
 out vec2 vUV1;
@@ -693,9 +723,13 @@ vec2 genTexcoord(int tci, int ttff, mat4 M, vec3 camNormal, int flip) {
 }
 
 void main() {
-  vec4 dif = aDiffuseBGRA.zyxw;               // B,G,R,A -> R,G,B,A
-  vec4 worldPos = uWorld * vec4(aPos, 1.0);
-  vec4 viewPos = uWV * vec4(aPos, 1.0);
+  // No vertex colour: D3DMCS_COLOR1 falls back to the material's diffuse when lit, and
+  // an unlit vertex without one is white (D3D8 FF rules).
+  vec4 dif = uHasDiffuse ? aDiffuseBGRA.zyxw  // B,G,R,A -> R,G,B,A
+           : (uLighting ? uMatDiffuse : vec4(1.0));
+  vec3 spec = vec3(0.0);
+  vec4 worldPos = uWorld * vec4(aPos.xyz, 1.0);
+  vec4 viewPos = uWV * vec4(aPos.xyz, 1.0);
 
   // --- lighting ------------------------------------------------------------
   // D3DRS_COLORVERTEX defaults TRUE, so vertex colours feed the material
@@ -712,7 +746,7 @@ void main() {
   //       + matAmbient    * (D3DRS_AMBIENT + Σ att*lightAmbient)
   //       + matEmissive                                     (always 0 here)
   //   a   = vertexDiffuse.a, untouched.
-  if (uLighting) {
+  if (uLighting && !uRHW) {
     // !!! D3DRS_NORMALIZENORMALS IS FALSE. The normal is transformed by the
     // world matrix and NOT renormalised. The mesh generator's normals are an
     // unweighted average of face normals that is deliberately never
@@ -746,23 +780,38 @@ void main() {
     vec3 P = worldPos.xyz;
     vec3 difSum = vec3(0.0);         // Σ att * lightDiffuse * N·L
     vec3 ambSum = uAmbient;          // D3DRS_AMBIENT + Σ att * lightAmbient
+    vec3 specSum = vec3(0.0);        // Σ att * lightSpecular * (N·H)^Power, N·L > 0 only
     for (int i = 0; i < MAX_LIGHTS; i++) {
       if (i >= uNumLights) break;
-      vec3 d = uLightPos[i] - P;
-      float dist = length(d);
-      if (dist > uLightRange[i]) continue;
-      float att = uLightAtten[i].x + uLightAtten[i].y * dist +
-                  uLightAtten[i].z * dist * dist;
-      att = (att > 0.0) ? (1.0 / att) : 1.0;
-      vec3 L = d / max(dist, 1e-20);
+      vec3 L;
+      float att;
+      if (uLightType[i] == 3) {      // DIRECTIONAL: no position, range or attenuation
+        L = -uLightDir[i];
+        att = 1.0;
+      } else {
+        vec3 d = uLightPos[i] - P;
+        float dist = length(d);
+        if (dist > uLightRange[i]) continue;
+        att = uLightAtten[i].x + uLightAtten[i].y * dist +
+              uLightAtten[i].z * dist * dist;
+        att = (att > 0.0) ? (1.0 / att) : 1.0;
+        L = d / max(dist, 1e-20);
+      }
       float ndl = max(dot(N, L), 0.0);
       difSum += att * uLightDiffuse[i] * ndl;
       ambSum += att * uLightAmbient[i];
+      if (uSpecular && ndl > 0.0) {
+        vec3 H = normalize(normalize(uEye - P) + L);
+        float ndh = max(dot(N, H), 0.0);
+        specSum += att * uLightSpecular[i] * pow(ndh, uMatPower);
+      }
     }
     dif = vec4(clamp(dif.rgb * difSum + uMatAmbient * ambSum, 0.0, 1.0), dif.a);
+    spec = clamp(uMatSpecular * specSum, 0.0, 1.0);
   }
   vDiffuse = dif;
   vDiffuseFlat = dif;
+  vSpecular = spec;
 
   // --- texcoords -----------------------------------------------------------
   // D3DTSS_TCI_CAMERASPACENORMAL is the vertex normal in CAMERA space, which the
@@ -784,7 +833,7 @@ void main() {
   // RANGEFOGENABLE is on, so the distance is RADIAL eye-space distance, not
   // the eye-space z that a naive port uses.
   vFog = 1.0;
-  if (uFogEnable) {
+  if (uFogEnable && !uRHW) {
     float d = uRangeFog ? length(viewPos.xyz) : viewPos.z;
     float f;
     if (uFogMode == 3) f = (uFogEnd - d) / (uFogEnd - uFogStart);   // LINEAR
@@ -797,9 +846,21 @@ void main() {
   vClip = uClipEnable ? dot(worldPos, uClipPlane) : 1.0;
 ${useClipDistance ? '  gl_ClipDistance[0] = vClip;' : ''}
 
-  vec4 p = uWVP * vec4(aPos, 1.0);
+  vec4 p = uWVP * vec4(aPos.xyz, 1.0);
   // Impedance note 2: D3D clip z in [0,w] -> GL clip z in [-w,w].
   p.z = 2.0 * p.z - p.w;
+  if (uRHW) {
+    // Pre-transformed: (x, y) are screen pixels with D3D8's pixel centres on the
+    // integers (GL's are at +0.5), z in [0,1], and the 4th value is 1/w.
+    // D3D's top-left fill rule covers a centre lying on a left or top edge. GL's own
+    // rule, seen through the y flip, would cover the BOTTOM edge's instead; moving the
+    // geometry up and left by one subpixel step keeps integer edges off the centres,
+    // so coverage is D3D's whatever GL's rule is.
+    float w = 1.0 / aPos.w;
+    vec2 ndc = vec2(((aPos.x + 0.5 - uPixelBias) - uViewportPx.x) / uViewportPx.z * 2.0 - 1.0,
+                    1.0 - ((aPos.y + 0.5 - uPixelBias) - uViewportPx.y) / uViewportPx.w * 2.0);
+    p = vec4(ndc * w, (2.0 * aPos.z - 1.0) * w, w);
+  }
   gl_Position = p;
 }`;
 }
@@ -809,6 +870,7 @@ function buildFS(useClipDistance) {
 precision highp float;
 
 in vec4 vDiffuse;
+in vec3 vSpecular;
 flat in vec4 vDiffuseFlat;
 in vec2 vUV0;
 in vec2 vUV1;
@@ -834,6 +896,7 @@ uniform vec4 uTexFactor;    // D3DRS_TEXTUREFACTOR, as D3DTA_TFACTOR
 uniform bool uShadeFlat;    // D3DRS_SHADEMODE == D3DSHADE_FLAT
 uniform vec3 uFogColor;
 uniform bool uFogEnableFS;
+uniform bool uSpecularFS;   // D3DRS_SPECULARENABLE: specular added after the stages, before fog
 
 uniform bool  uAlphaTest;   // D3DRS_ALPHATESTENABLE
 uniform int   uAlphaFunc;   // D3DCMPFUNC
@@ -933,6 +996,8 @@ void main() {
 
   if (uAlphaTest && !alphaPasses(cur.a)) discard;
 
+  if (uSpecularFS) cur.rgb = min(cur.rgb + vSpecular, vec3(1.0));
+
   // D3D blends fog into COLOUR ONLY; alpha is untouched.
   if (uFogEnableFS) cur.rgb = mix(uFogColor, cur.rgb, vFog);
 
@@ -999,7 +1064,16 @@ function normalMatrix3(m, out) {
 export class MiniD3D8 {
   /**
    * @param {HTMLCanvasElement} canvas
-   * @param {object} [opts] { antialias, preserveDrawingBuffer, rangeFogSupported }
+   * @param {object} [opts] { antialias, preserveDrawingBuffer, rangeFogSupported,
+   *        anisotropy, backbuffer10 }
+   *
+   * opts.backbuffer10 [remaster]: the backbuffer is an offscreen RGB10_A2 framebuffer the
+   * size of the canvas, and Present() copies it to the canvas with a +-1 LSB triangular
+   * dither. Blending (a fade's black quad over a finished frame, the original's only fade)
+   * then rounds at 10 bits instead of 8, and the dither turns what 8 bits cannot hold into
+   * noise instead of contour bands. The original's backbuffer is 32-bit X8R8G8B8 with
+   * DITHERENABLE never set (D3D8_API.md), so this is off unless asked for: without it the
+   * device binds the default framebuffer exactly as before.
    */
   constructor(canvas, opts = {}) {
     const attribs = {
@@ -1067,7 +1141,10 @@ export class MiniD3D8 {
       tex0: U('uTex0'), tex1: U('uTex1'),
       stage: U('uStage'), texFactor: U('uTexFactor'), shadeFlat: U('uShadeFlat'),
       lighting: U('uLighting'), ambient: U('uAmbient'), numLights: U('uNumLights'),
-      matAmbient: U('uMatAmbient'),
+      matAmbient: U('uMatAmbient'), matDiffuse: U('uMatDiffuse'), matSpecular: U('uMatSpecular'),
+      matPower: U('uMatPower'), specular: U('uSpecular'), specularFS: U('uSpecularFS'),
+      hasDiffuse: U('uHasDiffuse'), rhw: U('uRHW'), viewportPx: U('uViewportPx'), pixelBias: U('uPixelBias'), eye: U('uEye'),
+      lightType: U('uLightType[0]'), lightDir: U('uLightDir[0]'), lightSpecular: U('uLightSpecular[0]'),
       lightPos: U('uLightPos[0]'), lightDiffuse: U('uLightDiffuse[0]'),
       lightAmbient: U('uLightAmbient[0]'), lightRange: U('uLightRange[0]'),
       lightAtten: U('uLightAtten[0]'),
@@ -1085,6 +1162,10 @@ export class MiniD3D8 {
     gl.uniform1i(this.u.tex0, 0);
     gl.uniform1i(this.u.tex1, 1);
     gl.uniform1i(this.u.clipDiscard, 0);
+    // FVF 0x252's answers (Sonnet's only format): vertex colour present, not pre-transformed
+    gl.uniform1i(this.u.hasDiffuse, 1);
+    gl.uniform1i(this.u.rhw, 0);
+    gl.uniform4f(this.u.matDiffuse, 0, 0, 0, 0);   // the D3D8 default material is all zero
 
     // --- geometry: one streaming VBO/IBO, re-specified per draw --------------
     this.vao = gl.createVertexArray();
@@ -1185,6 +1266,9 @@ export class MiniD3D8 {
     this.lightEnabled = [];
     this._lightsDirty = true;
     this._lp = new Float32Array(MAX_LIGHTS * 3);
+    this._ltype = new Int32Array(MAX_LIGHTS).fill(1);
+    this._ldir = new Float32Array(MAX_LIGHTS * 3);
+    this._lspec = new Float32Array(MAX_LIGHTS * 3);
     this._ld = new Float32Array(MAX_LIGHTS * 3);
     this._la = new Float32Array(MAX_LIGHTS * 3);
     this._lr = new Float32Array(MAX_LIGHTS);
@@ -1223,6 +1307,8 @@ export class MiniD3D8 {
 
     // --- render targets ------------------------------------------------------
     this._fbo = gl.createFramebuffer();
+    this._bb = null;                    // opts.backbuffer10: { fbo, tex, depth, w, h }
+    if (opts.backbuffer10) { this._bb10 = true; this._bbEnsure(); gl.bindFramebuffer(gl.FRAMEBUFFER, this._bb.fbo); }
     this._depthRBs = new Map();         // "WxH" -> WebGLRenderbuffer
     this.currentTarget = null;          // null == the backbuffer
     this._targetWidth = canvas.width;
@@ -1283,7 +1369,101 @@ export class MiniD3D8 {
    * in FUN_00402c72. 2001 drivers tolerated it; here BeginScene/EndScene are
    * pure bookkeeping and Present is the frame boundary.
    */
-  Present() { this.gl.flush(); this.frameCount++; return 0; }
+  Present() { if (this._bb10) this._presentBB(); this.gl.flush(); this.frameCount++; return 0; }
+
+  // ---- opts.backbuffer10 ----------------------------------------------------
+  // The framebuffer the device calls "the backbuffer": the default one, or the 10-bit one.
+  _bbFbo() { return this._bb10 ? this._bbEnsure().fbo : null; }
+  // (re)allocate the 10-bit backbuffer at the canvas's size
+  _bbEnsure() {
+    const gl = this.gl, w = this.canvas.width, h = this.canvas.height;
+    if (this._bb && this._bb.w === w && this._bb.h === h) return this._bb;
+    const prevTex = gl.getParameter(gl.TEXTURE_BINDING_2D), prevFb = gl.getParameter(gl.FRAMEBUFFER_BINDING);
+    const wasBB = !this._bb || prevFb === this._bb.fbo;   // a resize while bound keeps it bound
+    if (this._bb) { gl.deleteFramebuffer(this._bb.fbo); gl.deleteTexture(this._bb.tex); gl.deleteRenderbuffer(this._bb.depth); }
+    const tex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGB10_A2, w, h);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.bindTexture(gl.TEXTURE_2D, prevTex);
+    const depth = gl.createRenderbuffer();
+    gl.bindRenderbuffer(gl.RENDERBUFFER, depth);
+    gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, w, h);
+    gl.bindRenderbuffer(gl.RENDERBUFFER, null);
+    const fbo = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depth);
+    const st = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, wasBB ? fbo : prevFb);
+    if (st !== gl.FRAMEBUFFER_COMPLETE) throw new Error('minid3d8: incomplete RGB10_A2 backbuffer 0x' + st.toString(16));
+    this._bb = { fbo, tex, depth, w, h };
+    return this._bb;
+  }
+  // Present: the 10-bit frame to the canvas, dithered (triangular, +-1 LSB of 8 bits), with
+  // every piece of GL state it touches put back.
+  _presentBB() {
+    const gl = this.gl, bb = this._bbEnsure();
+    if (!this._bbProg) {
+      const sh = (type, src) => { const o = gl.createShader(type); gl.shaderSource(o, src); gl.compileShader(o); if (!gl.getShaderParameter(o, gl.COMPILE_STATUS)) throw new Error('minid3d8 backbuffer10: ' + gl.getShaderInfoLog(o)); return o; };
+      const prog = gl.createProgram();
+      gl.attachShader(prog, sh(gl.VERTEX_SHADER, `#version 300 es
+void main() { vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2)); gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0); }`));
+      gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, `#version 300 es
+precision highp float; precision highp int;
+uniform sampler2D uFrame; out vec4 o;
+float h(uvec2 p, uint s) { uint x = p.x * 1664525u + p.y * 1013904223u + s; x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16; return float(x) / 4294967295.0; }
+void main() {
+  uvec2 p = uvec2(gl_FragCoord.xy);
+  vec3 c = texelFetch(uFrame, ivec2(p), 0).rgb;
+  float d = (h(p, 0x9e3779b9u) + h(p, 0x85ebca6bu) - 1.0) / 255.0;
+  o = vec4(clamp(c + d, 0.0, 1.0), 1.0);
+}`));
+      gl.linkProgram(prog);
+      if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error('minid3d8 backbuffer10: ' + gl.getProgramInfoLog(prog));
+      this._bbProg = prog; this._bbLoc = gl.getUniformLocation(prog, 'uFrame'); this._bbVao = gl.createVertexArray();
+      this._bbUnit = gl.getParameter(gl.MAX_COMBINED_TEXTURE_IMAGE_UNITS) - 1;
+    }
+    const prev = {
+      fb: gl.getParameter(gl.FRAMEBUFFER_BINDING), prog: gl.getParameter(gl.CURRENT_PROGRAM), vao: gl.getParameter(gl.VERTEX_ARRAY_BINDING),
+      active: gl.getParameter(gl.ACTIVE_TEXTURE), vp: gl.getParameter(gl.VIEWPORT), mask: gl.getParameter(gl.COLOR_WRITEMASK),
+    };
+    const caps = [gl.BLEND, gl.DEPTH_TEST, gl.CULL_FACE, gl.SCISSOR_TEST, gl.POLYGON_OFFSET_FILL, gl.SAMPLE_ALPHA_TO_COVERAGE];
+    if (this.useClipDistance) caps.push(this.CLIP_DISTANCE0);
+    const on = caps.map((c) => gl.isEnabled(c));
+    gl.activeTexture(gl.TEXTURE0 + this._bbUnit);
+    const prevTex = gl.getParameter(gl.TEXTURE_BINDING_2D), prevSampler = gl.getParameter(gl.SAMPLER_BINDING);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    for (const c of caps) gl.disable(c);
+    gl.viewport(0, 0, this.canvas.width, this.canvas.height);
+    gl.colorMask(true, true, true, true);
+    gl.useProgram(this._bbProg); gl.bindVertexArray(this._bbVao);
+    gl.bindTexture(gl.TEXTURE_2D, bb.tex); gl.bindSampler(this._bbUnit, null);
+    gl.uniform1i(this._bbLoc, this._bbUnit);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    gl.bindTexture(gl.TEXTURE_2D, prevTex); gl.bindSampler(this._bbUnit, prevSampler);
+    gl.activeTexture(prev.active);
+    gl.useProgram(prev.prog); gl.bindVertexArray(prev.vao);
+    caps.forEach((c, i) => (on[i] ? gl.enable(c) : gl.disable(c)));
+    gl.viewport(prev.vp[0], prev.vp[1], prev.vp[2], prev.vp[3]);
+    gl.colorMask(prev.mask[0], prev.mask[1], prev.mask[2], prev.mask[3]);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, prev.fb);
+  }
+  // readPixels from whatever is bound, as 8-bit RGBA (the 10-bit backbuffer converted)
+  _readRGBA8(x, y, w, h, px) {
+    const gl = this.gl;
+    if (!this._bb10 || this.currentTarget) { gl.readPixels(x, y, w, h, gl.RGBA, gl.UNSIGNED_BYTE, px); return px; }
+    const raw = new Uint32Array(w * h);
+    gl.readPixels(x, y, w, h, gl.RGBA, gl.UNSIGNED_INT_2_10_10_10_REV, raw);
+    const c = (v) => Math.round((v * 255) / 1023);
+    for (let i = 0; i < w * h; i++) {
+      const v = raw[i];
+      px[4 * i] = c(v & 1023); px[4 * i + 1] = c((v >>> 10) & 1023); px[4 * i + 2] = c((v >>> 20) & 1023);
+      px[4 * i + 3] = Math.round(((v >>> 30) & 3) * 255 / 3);
+    }
+    return px;
+  }
 
   /**
    * FUN_0040149b + FUN_00402c72(0) — Present, then restore the backbuffer and
@@ -1359,6 +1539,11 @@ export class MiniD3D8 {
     gl.viewport(Math.round(v.x * s), Math.round(targetH - (v.y + v.height) * s),
       Math.round(v.width * s), Math.round(v.height * s));
     gl.depthRange(v.minZ, v.maxZ);
+    if (this.u) {
+      gl.uniform4f(this.u.viewportPx, v.x, v.y, v.width, v.height);   // XYZRHW, logical pixels
+      this._subpixel ??= 2 ** -(gl.getParameter(gl.SUBPIXEL_BITS) || 4);
+      gl.uniform1f(this.u.pixelBias, this._subpixel / s);
+    }
   }
 
   /**
@@ -1425,6 +1610,13 @@ export class MiniD3D8 {
         this._normalMode === 'inverse'
           ? normalMatrix3(this._wv.m, this._nrmWV)
           : worldMatrix3(this._wv.m, this._nrmWV));
+      // The camera in world space, for specular's view vector: VIEW is rigid (a look-at),
+      // so the eye is -t R^T.
+      const v = this.transforms[D3DTS_VIEW].m;
+      gl.uniform3f(this.u.eye,
+        -(v[12] * v[0] + v[13] * v[1] + v[14] * v[2]),
+        -(v[12] * v[4] + v[13] * v[5] + v[14] * v[6]),
+        -(v[12] * v[8] + v[13] * v[9] + v[14] * v[10]));
       this._matDirty = false;
     }
     if (this._texMatDirty[0]) {
@@ -1569,12 +1761,9 @@ export class MiniD3D8 {
             'D3DRS_AMBIENTMATERIALSOURCE (its D3D8 default, and what Sonnet relies on).');
         }
         break;
-      case D3DRS_SPECULARENABLE:
-        if (value) {
-          throw new Error('minid3d8: specular lighting is not implemented. ' +
-            'Sonnet never sets D3DRS_SPECULARENABLE and every material has a ' +
-            'zero specular (D3D8_API.md §4.3).');
-        }
+      case D3DRS_SPECULARENABLE:     // D3D8 default FALSE: Sonnet never sets it
+        gl.uniform1i(this.u.specular, value ? 1 : 0);
+        gl.uniform1i(this.u.specularFS, value ? 1 : 0);
         break;
       case D3DRS_STENCILENABLE:
         if (value) throw new Error('minid3d8: no stencil buffer — Sonnet never uses one.');
@@ -1750,12 +1939,17 @@ export class MiniD3D8 {
   }
 
   /**
-   * IDirect3DDevice8::SetVertexShader [vtbl 0x130]. The original calls this
-   * exactly once, with the FVF 0x252, and never again.
+   * IDirect3DDevice8::SetVertexShader [vtbl 0x130]. Sonnet calls this exactly once,
+   * with the FVF 0x252; synergy remix switches between 0x112, 0x142 and 0x144.
    */
   SetVertexShader(fvf) {
-    fvfStride(fvf);        // throws on anything but 0x252
-    this.fvf = fvf;
+    const l = fvfLayout(fvf);   // throws on an FVF not recorded
+    if (this.fvf !== fvf) {
+      this.fvf = fvf;
+      this._boundStride = -1;   // attribute layout follows
+      this.gl.uniform1i(this.u.hasDiffuse, l.diffuse >= 0 ? 1 : 0);
+      this.gl.uniform1i(this.u.rhw, l.posSize === 4 ? 1 : 0);
+    }
     return 0;
   }
   GetVertexShader() { return this.fvf; }
@@ -1784,16 +1978,18 @@ export class MiniD3D8 {
         throw new Error('minid3d8: a non-zero material Emissive is not implemented. ' +
           'Every Sonnet material has Emissive = 0 (D3D8_API.md §4.3).');
       }
-      if (nz(mat.Specular)) {
-        throw new Error('minid3d8: a non-zero material Specular is not implemented. ' +
-          'Sonnet never enables D3DRS_SPECULARENABLE and every material has ' +
-          'Specular = 0.');
-      }
     }
     this.material = mat || null;
     const a = mat && mat.Ambient;
     this.gl.uniform3f(this.u.matAmbient,
       a ? (a.r || 0) : 0, a ? (a.g || 0) : 0, a ? (a.b || 0) : 0);
+    // Diffuse is the lit colour only where the FVF has no vertex colour (D3DMCS_COLOR1's
+    // fallback); Specular and Power only count under D3DRS_SPECULARENABLE.
+    const d = mat && mat.Diffuse, sp = mat && mat.Specular;
+    this.gl.uniform4f(this.u.matDiffuse, d ? (d.r || 0) : 0, d ? (d.g || 0) : 0, d ? (d.b || 0) : 0,
+      d ? (d.a === undefined ? 1 : d.a) : 0);
+    this.gl.uniform3f(this.u.matSpecular, sp ? (sp.r || 0) : 0, sp ? (sp.g || 0) : 0, sp ? (sp.b || 0) : 0);
+    this.gl.uniform1f(this.u.matPower, mat && mat.Power ? mat.Power : 0);
     return 0;
   }
   GetMaterial() { return this.material; }
@@ -1816,9 +2012,9 @@ export class MiniD3D8 {
         'Raise MAX_LIGHTS (and the shader arrays) if a remaster needs more.');
     }
     const type = light.Type === undefined ? D3DLIGHT_POINT : light.Type;
-    if (type !== D3DLIGHT_POINT) {
-      throw new Error('minid3d8: only D3DLIGHT_POINT is implemented (got Type=' + type +
-        '). FUN_00405d13 creates point lights and nothing in Sonnet changes that.');
+    if (type !== D3DLIGHT_POINT && type !== 3) {
+      throw new Error('minid3d8: only D3DLIGHT_POINT and D3DLIGHT_DIRECTIONAL are implemented ' +
+        '(got Type=' + type + '). Sonnet makes point lights; synergy remix directional ones.');
     }
     const p = light.Position || { x: 0, y: 0, z: 0 };
     const pos = Array.isArray(p) ? { x: p[0], y: p[1], z: p[2] } : p;
@@ -1828,6 +2024,14 @@ export class MiniD3D8 {
       Diffuse: col(light.Diffuse, { r: 1, g: 1, b: 1, a: 1 }),
       Ambient: col(light.Ambient, { r: 0, g: 0, b: 0, a: 0 }),
       Position: { x: pos.x || 0, y: pos.y || 0, z: pos.z || 0 },
+      Specular: col(light.Specular, { r: 0, g: 0, b: 0, a: 0 }),
+      // D3D normalises a directional light's direction; stored normalised
+      Direction: (() => {
+        const q = light.Direction || [0, 0, 1];
+        const v = Array.isArray(q) || ArrayBuffer.isView(q) ? { x: q[0], y: q[1], z: q[2] } : q;
+        const n = Math.hypot(v.x || 0, v.y || 0, v.z || 0) || 1;
+        return { x: (v.x || 0) / n, y: (v.y || 0) / n, z: (v.z || 0) / n };
+      })(),
       Range: light.Range === undefined ? 2000.0 : light.Range,
       Falloff: light.Falloff === undefined ? 1.0 : light.Falloff,
       Attenuation0: light.Attenuation0 || 0,
@@ -1865,6 +2069,9 @@ export class MiniD3D8 {
       this._ld[n * 3] = L.Diffuse.r; this._ld[n * 3 + 1] = L.Diffuse.g; this._ld[n * 3 + 2] = L.Diffuse.b;
       this._la[n * 3] = L.Ambient.r; this._la[n * 3 + 1] = L.Ambient.g; this._la[n * 3 + 2] = L.Ambient.b;
       this._lr[n] = L.Range;
+      this._ltype[n] = L.Type;
+      this._ldir[n * 3] = L.Direction.x; this._ldir[n * 3 + 1] = L.Direction.y; this._ldir[n * 3 + 2] = L.Direction.z;
+      this._lspec[n * 3] = L.Specular.r; this._lspec[n * 3 + 1] = L.Specular.g; this._lspec[n * 3 + 2] = L.Specular.b;
       this._lat[n * 3] = L.Attenuation0;
       this._lat[n * 3 + 1] = L.Attenuation1;
       this._lat[n * 3 + 2] = L.Attenuation2;
@@ -1877,6 +2084,9 @@ export class MiniD3D8 {
       gl.uniform3fv(this.u.lightAmbient, this._la);
       gl.uniform1fv(this.u.lightRange, this._lr);
       gl.uniform3fv(this.u.lightAtten, this._lat);
+      gl.uniform1iv(this.u.lightType, this._ltype);
+      gl.uniform3fv(this.u.lightDir, this._ldir);
+      gl.uniform3fv(this.u.lightSpecular, this._lspec);
     }
     this._lightsDirty = false;
   }
@@ -1912,9 +2122,13 @@ export class MiniD3D8 {
 
   /** IDirect3DDevice8::SetTextureStageState [vtbl 0xc8]. */
   SetTextureStageState(stage, type, value) {
-    if (stage < 0 || stage > 1) {
-      throw new Error('minid3d8: only stages 0 and 1 exist (D3D8_API.md §5: the ' +
-        'original never touches another). Got stage ' + stage + '.');
+    if (stage < 0 || stage > 7) throw new Error('minid3d8: no texture stage ' + stage + '.');
+    if (stage > 1) {
+      // Only stages 0 and 1 are combined. A later stage may be written only to DISABLE
+      // its colour or alpha op (synergy remix resets stages 2..7 so); anything else throws.
+      if ((type === D3DTSS_COLOROP || type === D3DTSS_ALPHAOP) && value === D3DTOP_DISABLE) return 0;
+      throw new Error('minid3d8: only stages 0 and 1 are combined; stage ' + stage +
+        ' may only be set to D3DTOP_DISABLE (got type ' + type + ' = ' + value + ').');
     }
     const st = this.tss[stage];
     if (type === D3DTSS_ADDRESS) {          // shim convenience: both axes
@@ -2106,7 +2320,7 @@ export class MiniD3D8 {
    * mips), D3DUSAGE_RENDERTARGET, D3DPOOL_DEFAULT, A8R8G8B8 or X8R8G8B8.
    * Size is entirely caller-supplied — nothing here knows 64/128/256/512.
    */
-  createRenderTargetTexture(w, h, hasAlpha = true) {
+  createRenderTargetTexture(w, h, hasAlpha = true, opts = {}) {
     const gl = this.gl;
     const tex = gl.createTexture();
     gl.activeTexture(gl.TEXTURE0);
@@ -2116,10 +2330,46 @@ export class MiniD3D8 {
     this._invalidateTexBinding();
     // flipV: impedance note 7 — the rasteriser writes NDC +y up into GL's
     // bottom-up texture, so D3D's v is the GL t flipped.
-    return {
+    const handle = {
       tex, width: w, height: h, levels: 1, hasMips: false,
       flipV: true, isRenderTarget: true, hasAlpha: !!hasAlpha,
     };
+    // REMASTER-ONLY, opt-in (opts.samples > 1): draw into a multisampled colour and
+    // depth renderbuffer pair, resolved into `tex` when the target is switched away
+    // (SetRenderTarget). The originals' targets had no multisampling; no port passes this.
+    const samples = Math.min(opts.samples | 0, gl.getParameter(gl.MAX_SAMPLES));
+    if (samples > 1) {
+      const rb = (fmt) => {
+        const r = gl.createRenderbuffer();
+        gl.bindRenderbuffer(gl.RENDERBUFFER, r);
+        gl.renderbufferStorageMultisample(gl.RENDERBUFFER, samples, fmt, w, h);
+        return r;
+      };
+      const color = rb(hasAlpha ? gl.RGBA8 : gl.RGB8), depth = rb(gl.DEPTH_COMPONENT24);
+      gl.bindRenderbuffer(gl.RENDERBUFFER, null);
+      const fbo = gl.createFramebuffer();
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+      gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, color);
+      gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depth);
+      const st = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.currentTarget ? (this.currentTarget.msaa ? this.currentTarget.msaa.fbo : this._fbo) : this._bbFbo());
+      if (st !== gl.FRAMEBUFFER_COMPLETE) throw new Error('minid3d8: incomplete multisampled render target 0x' + st.toString(16));
+      handle.msaa = { samples, color, depth, fbo };
+    }
+    return handle;
+  }
+
+  // The multisampled target's samples into its texture (createRenderTargetTexture).
+  _resolveTarget(t) {
+    const gl = this.gl;
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, t.msaa.fbo);
+    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, this._fbo);
+    gl.framebufferTexture2D(gl.DRAW_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t.tex, 0);
+    gl.framebufferRenderbuffer(gl.DRAW_FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, null);
+    gl.blitFramebuffer(0, 0, t.width, t.height, 0, 0, t.width, t.height, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
+    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
+    if (this._bb10) gl.bindFramebuffer(gl.FRAMEBUFFER, this._bbFbo());
   }
 
   /** Re-upload a whole texture. The animated texture at line 10796 is instead
@@ -2149,6 +2399,12 @@ export class MiniD3D8 {
 
   destroyTexture(handle) {
     if (handle && handle.tex) this.gl.deleteTexture(handle.tex);
+    if (handle && handle.msaa) {
+      const gl = this.gl;
+      gl.deleteFramebuffer(handle.msaa.fbo);
+      gl.deleteRenderbuffer(handle.msaa.color); gl.deleteRenderbuffer(handle.msaa.depth);
+      handle.msaa = null;
+    }
   }
 
   /** IDirect3DDevice8::SetTexture [vtbl 0xc4]. `tex` may be null. */
@@ -2221,8 +2477,9 @@ export class MiniD3D8 {
         '(the shim collapses the original\'s single shared 1024x512 D24S8 into ' +
         'a per-size renderbuffer cache).');
     }
+    if (this.currentTarget && this.currentTarget.msaa) this._resolveTarget(this.currentTarget);
     if (!colorTarget || colorTarget.__minid3d8BackBuffer) {
-      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this._bbFbo());
       this.currentTarget = null;
       this._targetWidth = this.canvas.width;
       this._targetHeight = this.canvas.height;
@@ -2239,11 +2496,15 @@ export class MiniD3D8 {
       throw new Error('minid3d8: SetRenderTarget needs a handle from ' +
         'createRenderTargetTexture (D3DUSAGE_RENDERTARGET), not a content texture.');
     }
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this._fbo);
-    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D,
-      colorTarget.tex, 0);
-    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER,
-      this._depthRBFor(colorTarget.width, colorTarget.height));
+    if (colorTarget.msaa) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, colorTarget.msaa.fbo);
+    } else {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this._fbo);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D,
+        colorTarget.tex, 0);
+      gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER,
+        this._depthRBFor(colorTarget.width, colorTarget.height));
+    }
     const st = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
     if (st !== gl.FRAMEBUFFER_COMPLETE) {
       throw new Error('minid3d8: incomplete render-target framebuffer 0x' + st.toString(16));
@@ -2419,15 +2680,22 @@ export class MiniD3D8 {
     }
     gl.bufferData(gl.ARRAY_BUFFER, this._byteView(pVerts, byteLen), gl.STREAM_DRAW);
     if (this._boundStride !== stride) {
-      // FVF 0x252 offsets: pos 0, normal 12, diffuse 24, uv0 28, uv1 36.
-      // Only the stride is variable (a remaster may fatten the vertex).
-      gl.vertexAttribPointer(0, 3, gl.FLOAT, false, stride, 0);
-      gl.vertexAttribPointer(1, 3, gl.FLOAT, false, stride, 12);
+      // The current FVF's offsets (fvfLayout); 0x252: pos 0, normal 12, diffuse 24,
+      // uv0 28, uv1 36. The stride may exceed the FVF's (a remaster may fatten the vertex).
+      // An attribute the FVF lacks reads a constant: normal 0, colour white, uv 0.
+      const l = fvfLayout(this.fvf === undefined ? FVF_XYZ_NORMAL_DIFFUSE_TEX2 : this.fvf);
+      const attr = (loc, size, type, norm, off, k) => {
+        if (off < 0) { gl.disableVertexAttribArray(loc); gl.vertexAttrib4f(loc, ...k); return; }
+        gl.enableVertexAttribArray(loc);
+        gl.vertexAttribPointer(loc, size, type, norm, stride, off);
+      };
+      attr(0, l.posSize, gl.FLOAT, false, l.pos, null);
+      attr(1, 3, gl.FLOAT, false, l.normal, [0, 0, 0, 1]);
       // D3DCOLOR: 4 normalised unsigned bytes in memory order B,G,R,A —
       // unswizzled in the vertex shader (impedance note 4).
-      gl.vertexAttribPointer(2, 4, gl.UNSIGNED_BYTE, true, stride, 24);
-      gl.vertexAttribPointer(3, 2, gl.FLOAT, false, stride, 28);
-      gl.vertexAttribPointer(4, 2, gl.FLOAT, false, stride, 36);
+      attr(2, 4, gl.UNSIGNED_BYTE, true, l.diffuse, [1, 1, 1, 1]);
+      attr(3, 2, gl.FLOAT, false, l.uv0, [0, 0, 0, 1]);
+      attr(4, 2, gl.FLOAT, false, l.uv1, [0, 0, 0, 1]);
       this._boundStride = stride;
     }
   }
@@ -2823,7 +3091,7 @@ export class MiniD3D8 {
     // GL window coords have y = 0 at the BOTTOM.
     const gy = this._targetHeight - Math.round((y + h) * s);
     const px = new Uint8Array(gw * gh * 4);
-    gl.readPixels(gx, gy, gw, gh, gl.RGBA, gl.UNSIGNED_BYTE, px);
+    this._readRGBA8(gx, gy, gw, gh, px);
     const out = new Uint32Array(w * h);
     // Sample one texel per logical pixel (renderScale > 1 supersamples) and
     // flip back to D3D's top-down row order.
@@ -2842,8 +3110,7 @@ export class MiniD3D8 {
   /** Read back an RGBA pixel (GL window coords have y=0 at the BOTTOM). */
   readPixelGL(x, y) {
     const px = new Uint8Array(4);
-    this.gl.readPixels(x, y, 1, 1, this.gl.RGBA, this.gl.UNSIGNED_BYTE, px);
-    return px;
+    return this._readRGBA8(x, y, 1, 1, px);
   }
   /** Read back an RGBA pixel in D3D screen coords (y=0 at the TOP). */
   readPixel(x, y) { return this.readPixelGL(x, this._targetHeight - 1 - y); }

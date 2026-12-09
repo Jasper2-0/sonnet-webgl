@@ -28,7 +28,7 @@ title card links to both.
 
 | parameter | effect |
 |---|---|
-| `?start=beach` or `?start=0x1200` | boot straight into a scene |
+| `?debug&start=beach` or `?debug&start=0x1200` | boot straight into a scene (debugging; with `?debug`, keys 1–9, 0, `[` `]` `,` `.` jump) |
 | `?original` (or `?quality=original`) | the 2001 build's own behaviour, bugs included |
 | `?texscale=1`, `2` or `4` | texture grid (default 2) |
 | `?fontscale=1`, `2`, `4`, `8` | font atlas supersampling (default 2) |

@@ -243,8 +243,11 @@ export const SCENES = [
 let liveJump = null;                       // set once playback starts
 let livePos = () => 0;
 
+// SCENE JUMPS ARE A DEBUGGING AID, ONLY UNDER ?debug (2026-12-09). A live jump re-warms
+// the scene objects from the new position, and a viewer reported the intro's vertical
+// colour bars glitching and flickering after one; the release plays straight through.
 addEventListener('keydown', (e) => {
-  if (e.metaKey || e.ctrlKey || e.altKey) return;
+  if (!DEBUG || e.metaKey || e.ctrlKey || e.altKey) return;
   const hit = SCENES.find(x => x[0] === e.key);
   const step = { '[': -0x100, ']': 0x100, ',': -8, '.': 8 }[e.key];
   if (!hit && step === undefined) return;
@@ -421,7 +424,16 @@ async function boot(assets, { wantAudio = false } = {}) {
   // TERRAIN_DETAIL.md). ?aniso=N overrides either way.
   const anisoParam = Number(params.get('aniso'));
   const ANISO = Number.isFinite(anisoParam) && anisoParam >= 1 ? anisoParam : 1;
-  const d3d = new MiniD3D8(canvas, { anisotropy: ANISO });
+  // THE FADES' BANDING (2026-12-09, a viewer on an HDR display). The fade is a black quad
+  // blended over the finished frame; in an 8-bit backbuffer the last visible frames hold
+  // the sky's gradient in a handful of levels, and HDR mapping makes those steps stand out.
+  // The original has the same 8-bit backbuffer (X8R8G8B8, no dither). The remaster renders
+  // into a 10-bit backbuffer and dithers to the canvas (minid3d8 opts.backbuffer10); ?bb=8
+  // turns it off. Never on a measured page or ?original (REMASTER_DEFAULT).
+  // ?bb=10 asks for it explicitly, a measured page included (the banding gate measures it).
+  const BB10 = params.get('bb') === '10' || (REMASTER_DEFAULT && params.get('bb') !== '8');
+  const d3d = new MiniD3D8(canvas, { anisotropy: ANISO, backbuffer10: BB10 });
+  document.documentElement.dataset.backbuffer = BB10 ? '10' : '8';
   d3dRef = d3d;
   fit();
   d3d.setRenderScale(canvas.width / 640);
@@ -1072,7 +1084,21 @@ if (HEADLESS) {
   });
   // When the show ends the card comes back, and "replay" reloads: precalc state is
   // spent, and a fresh boot is the one path that is known to start correctly.
+  // THE SCREEN STAYS ON WHILE THE SHOW PLAYS (Screen Wake Lock, where the browser has it).
+  // A viewer's screensaver started in fullscreen mid-show. The lock drops whenever the tab
+  // is hidden, so it is taken again on return; it is released when the show ends. A
+  // refusal (no API, a denied permission, an inactive document) changes nothing.
+  let wakeLock = null, wantWake = false;
+  const takeWakeLock = async () => {
+    if (!wantWake || wakeLock || document.visibilityState !== 'visible' || !navigator.wakeLock) return;
+    try {
+      wakeLock = await navigator.wakeLock.request('screen');
+      wakeLock.addEventListener('release', () => { wakeLock = null; });
+    } catch { wakeLock = null; }
+  };
+  document.addEventListener('visibilitychange', () => { takeWakeLock(); });
   const showEnded = () => {
+    wantWake = false; wakeLock?.release().catch(() => {}); wakeLock = null;
     document.body.classList.remove('playing');
     document.body.classList.add('ended');
     startButton.textContent = 'replay';
@@ -1082,6 +1108,7 @@ if (HEADLESS) {
   const startShow = async () => {
     if (started) return;
     started = true;
+    wantWake = true; takeWakeLock();
     document.body.classList.add('playing');
     startButton.blur();
     // The click is the gesture an AudioContext needs, and it is also where the
@@ -1229,13 +1256,16 @@ if (HEADLESS) {
       jumping = false;
       return ms;
     }
-    window.__sonnetJump = jumpTo;
-    // Hand the key handler (registered at load, below) a live target and a way to
-    // read the current position for relative steps.
-    liveJump = jumpTo;
-    livePos = () => curPos;
+    // Jumps (keys, window.__sonnetJump, ?start=) exist only under ?debug.
+    if (DEBUG) {
+      window.__sonnetJump = jumpTo;
+      // Hand the key handler (registered at load, above) a live target and a way to
+      // read the current position for relative steps.
+      liveJump = jumpTo;
+      livePos = () => curPos;
+    }
 
-    const startParam = params.get('start');
+    const startParam = DEBUG ? params.get('start') : null;
     if (startParam) {
       const byName = SCENES.find(x => x[2].toLowerCase().includes(startParam.toLowerCase()));
       const pos = byName ? byName[1]

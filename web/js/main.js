@@ -435,6 +435,7 @@ async function boot(assets, { wantAudio = false } = {}) {
   const d3d = new MiniD3D8(canvas, { anisotropy: ANISO, backbuffer10: BB10 });
   document.documentElement.dataset.backbuffer = BB10 ? '10' : '8';
   d3dRef = d3d;
+  if (HEADLESS) window.__sonnetD3D = d3d;   // measured pages only: flarequery_test reads through it
   fit();
   d3d.setRenderScale(canvas.width / 640);
   d3d.applyDefaultState();

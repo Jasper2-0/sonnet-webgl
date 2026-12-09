@@ -1068,8 +1068,8 @@ export class MiniD3D8 {
    *        anisotropy, backbuffer10 }
    *
    * opts.backbuffer10 [remaster]: the backbuffer is an offscreen RGB10_A2 framebuffer the
-   * size of the canvas, and Present() copies it to the canvas with a +-1 LSB triangular
-   * dither. Blending (a fade's black quad over a finished frame, the original's only fade)
+   * size of the canvas, and Present() copies it to the canvas with a 1-LSB rectangular
+   * dither between levels (exact levels, black included, pass through). Blending (a fade's black quad over a finished frame, the original's only fade)
    * then rounds at 10 bits instead of 8, and the dither turns what 8 bits cannot hold into
    * noise instead of contour bands. The original's backbuffer is 32-bit X8R8G8B8 with
    * DITHERENABLE never set (D3D8_API.md), so this is off unless asked for: without it the
@@ -1401,7 +1401,7 @@ export class MiniD3D8 {
     this._bb = { fbo, tex, depth, w, h };
     return this._bb;
   }
-  // Present: the 10-bit frame to the canvas, dithered (triangular, +-1 LSB of 8 bits), with
+  // Present: the 10-bit frame to the canvas, dithered (rectangular, 1 LSB of 8 bits, only between levels), with
   // every piece of GL state it touches put back.
   _presentBB() {
     const gl = this.gl, bb = this._bbEnsure();
@@ -1417,8 +1417,14 @@ float h(uvec2 p, uint s) { uint x = p.x * 1664525u + p.y * 1013904223u + s; x ^=
 void main() {
   uvec2 p = uvec2(gl_FragCoord.xy);
   vec3 c = texelFetch(uFrame, ivec2(p), 0).rgb;
-  float d = (h(p, 0x9e3779b9u) + h(p, 0x85ebca6bu) - 1.0) / 255.0;
-  o = vec4(clamp(c + d, 0.0, 1.0), 1.0);
+  // Rectangular dither, and only between levels: a value within 0.13 of an 8-bit level (the
+  // 10-bit step is 0.249 of one) is that level, untouched, so black stays black. The first
+  // version added triangular noise everywhere: 1 in 8 black pixels came out as level 1, a
+  // fixed speckle a dark-boosting HDR display showed (2026-12-09).
+  vec3 v = c * 255.0, r = round(v);
+  float u = h(p, 0x9e3779b9u);
+  vec3 q = mix(floor(v + u), r, step(abs(v - r), vec3(0.13)));
+  o = vec4(clamp(q / 255.0, 0.0, 1.0), 1.0);
 }`));
       gl.linkProgram(prog);
       if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error('minid3d8 backbuffer10: ' + gl.getProgramInfoLog(prog));
@@ -3102,6 +3108,67 @@ void main() {
         const i = (sy * gw + sx) * 4;
         out[ry * w + rx] =
           (((px[i + 3] << 24) | (px[i] << 16) | (px[i + 1] << 8) | px[i + 2]) >>> 0);
+      }
+    }
+    return out;
+  }
+
+  /**
+   * [shim ext, remaster] readbackRect WITHOUT the stall: the rect is read into a pixel-pack
+   * buffer behind a fence, and the call returns the newest EARLIER request whose fence has
+   * signalled ({ px, tag }, px as readbackRect returns it), or null while none has. The
+   * caller gets occlusion one frame (sometimes two) late. The synchronous readbackRect makes
+   * the GPU finish every queued draw first: at native resolution in sonnet's beach scene
+   * that wait was 9 ms of every frame (2026-12-09). Never for ?quality=original.
+   */
+  readbackRectAsync(x, y, w = 4, h = 4, tag = null) {
+    const gl = this.gl;
+    if (!this._rbq) { this._rbq = []; this._rbFree = []; }
+    let done = null;
+    while (this._rbq.length) {
+      const r = this._rbq[0], st = gl.clientWaitSync(r.sync, 0, 0);
+      if (st !== gl.ALREADY_SIGNALED && st !== gl.CONDITION_SATISFIED) break;
+      this._rbq.shift(); gl.deleteSync(r.sync);
+      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, r.buf);
+      gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, r.data);
+      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+      this._rbFree.push(r.buf);
+      done = { px: this._rbDecode(r.ten ? this._rgba8Of(r.data) : r.data, r.gw, r.gh, r.w, r.h, r.s), tag: r.tag };
+    }
+    // a GPU that falls behind: drop the oldest pending request rather than pile them up
+    while (this._rbq.length >= 4) { const r = this._rbq.shift(); gl.deleteSync(r.sync); this._rbFree.push(r.buf); }
+    const s = this.currentTarget ? 1 : (this.renderScale || 1);
+    const gx = Math.round(x * s), gw = Math.round(w * s), gh = Math.round(h * s);
+    const gy = this._targetHeight - Math.round((y + h) * s);
+    const ten = !!(this._bb10 && !this.currentTarget), bytes = gw * gh * 4;
+    const buf = this._rbFree.pop() ?? gl.createBuffer();
+    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, buf);
+    gl.bufferData(gl.PIXEL_PACK_BUFFER, bytes, gl.STREAM_READ);
+    gl.readPixels(gx, gy, gw, gh, gl.RGBA, ten ? gl.UNSIGNED_INT_2_10_10_10_REV : gl.UNSIGNED_BYTE, 0);
+    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+    const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+    this._rbq.push({ buf, sync, gw, gh, w, h, s, ten, tag, data: ten ? new Uint32Array(gw * gh) : new Uint8Array(bytes) });
+    return done;
+  }
+  // RGB10_A2 words (UNSIGNED_INT_2_10_10_10_REV) as 8-bit RGBA, as _readRGBA8 converts them
+  _rgba8Of(raw) {
+    const px = new Uint8Array(raw.length * 4), c = (v) => Math.round((v * 255) / 1023);
+    for (let i = 0; i < raw.length; i++) {
+      const v = raw[i];
+      px[4 * i] = c(v & 1023); px[4 * i + 1] = c((v >>> 10) & 1023); px[4 * i + 2] = c((v >>> 20) & 1023);
+      px[4 * i + 3] = Math.round(((v >>> 30) & 3) * 255 / 3);
+    }
+    return px;
+  }
+  // readbackRect's sampling: one texel per logical pixel, rows top-down, 0xAARRGGBB
+  _rbDecode(px, gw, gh, w, h, s) {
+    const out = new Uint32Array(w * h);
+    for (let ry = 0; ry < h; ry++) {
+      const sy = gh - 1 - Math.min(gh - 1, Math.round(ry * s));
+      for (let rx = 0; rx < w; rx++) {
+        const sx = Math.min(gw - 1, Math.round(rx * s));
+        const i = (sy * gw + sx) * 4;
+        out[ry * w + rx] = (((px[i + 3] << 24) | (px[i] << 16) | (px[i + 1] << 8) | px[i + 2]) >>> 0);
       }
     }
     return out;

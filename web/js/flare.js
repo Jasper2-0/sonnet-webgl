@@ -150,6 +150,44 @@ export class SyncOcclusionQuery {
   }
 }
 
+/**
+ * The remaster's occlusion query (2026-12-09): readPixels into a pixel-pack buffer behind
+ * a fence (MiniD3D8.readbackRectAsync), answered with the newest result the GPU has
+ * finished, normally the previous frame's, compared against the marker THAT frame drew.
+ * The synchronous query makes the GPU finish the whole frame so far: at native resolution
+ * in the beach scene, 9 ms of every frame and below 60 fps (PERFORMANCE.md §1b). Until
+ * the first answer arrives (a scene's first frame) it reads synchronously. Same contract
+ * as SyncOcclusionQuery.sample; occlusion arrives ~17-33 ms late, which FLARE.md §6
+ * accepts for the remaster and ?quality=original must not do.
+ */
+export class AsyncOcclusionQuery extends SyncOcclusionQuery {
+  constructor(d3d) { super(d3d); this.name = 'async-pbo'; this.answer = null; }
+  sample(x, y, marker) {
+    const t0 = (typeof performance !== 'undefined') ? performance.now() : 0;
+    const want = marker & 0xffffff;
+    const r = this.d3d.readbackRectAsync(ftol(x), ftol(y), 4, 4, want);
+    if (r) {
+      let n = 0;
+      for (let i = 0; i < 16; i++) if ((r.px[i] & 0xffffff) === r.tag) n++;
+      this.answer = n / 16;
+      this.lastWant = r.tag;
+      this.lastFound = [r.px[0] & 0xffffff, r.px[5] & 0xffffff, r.px[10] & 0xffffff, r.px[15] & 0xffffff];
+    }
+    const t1 = (typeof performance !== 'undefined') ? performance.now() : 0;
+    this.lastMs = t1 - t0; this.totalMs += this.lastMs; this.calls++;
+    if (this.answer === null) this.answer = super.sample(x, y, marker);
+    return this.answer;
+  }
+}
+// The remaster (the live page's default, never a measured page or ?original) answers
+// asynchronously; ?flarequery=sync keeps the synchronous read.
+const asyncQueryDefault = () => {
+  try {
+    return !!globalThis.window?.__sonnetScales?.remasterDefault
+      && new URLSearchParams(location.search).get('flarequery') !== 'sync';
+  } catch { return false; }
+};
+
 // ===========================================================================
 // The flare object
 // ===========================================================================
@@ -175,7 +213,8 @@ export class Flare {
     this.width = o.width || K.WIDTH;
     this.height = o.height || K.HEIGHT;
 
-    this.query = o.query || new SyncOcclusionQuery(d3d);
+    this.query = o.query || (asyncQueryDefault() ? new AsyncOcclusionQuery(d3d) : new SyncOcclusionQuery(d3d));
+    try { document.documentElement.dataset.flarequery = this.query.name; } catch { /* node */ }
 
     // --- the marker quad (the static globals at DAT_004747c0, FUN_004026be)
     this.markerMat = { texture0: null, texture1: null, flags: K.MARKER_FLAGS, alphaRef: 0x80 };
